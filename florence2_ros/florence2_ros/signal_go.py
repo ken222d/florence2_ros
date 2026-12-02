@@ -180,3 +180,115 @@ class SignalGoGate:
             self._node.get_logger().info(f"ロボットがゴーサインを受理: route={key[0]} waypoint={key[1]}")
         else:
             self._node.get_logger().warn(f"ゴーサイン拒否: reason={value.get('reason', 'unknown')}")
+
+
+class ServiceGoGate:
+    def __init__(self, node, confirm_frames, go_service, active_topic, control_service="",
+                 callback_group=None, response_timeout_sec=5.0):
+        from std_msgs.msg import Bool
+        from std_srvs.srv import SetBool, Trigger
+        self._node = node
+        self._trigger = Trigger
+        self._set_bool = SetBool
+        self.confirm_frames = max(1, int(confirm_frames))
+        self.response_timeout_sec = response_timeout_sec
+        self._lock = threading.Lock()
+        self._active = False
+        self._streak = 0
+        self._reason = ""
+        self._pending = None
+        self._sent_at = 0.0
+        self._result = ""
+        self._go_client = node.create_client(Trigger, go_service, callback_group=callback_group)
+        self._control_client = (node.create_client(SetBool, control_service, callback_group=callback_group)
+                                if control_service else None)
+        qos = QoSProfile(history=HistoryPolicy.KEEP_LAST, depth=1,
+                         reliability=ReliabilityPolicy.RELIABLE,
+                         durability=DurabilityPolicy.TRANSIENT_LOCAL)
+        node.create_subscription(Bool, active_topic, self._on_active, qos, callback_group=callback_group)
+        node.create_timer(0.2, self._on_tick, callback_group=callback_group)
+        node.get_logger().info(
+            f"ゴーサイン連携(service): 開始状態={active_topic}, go={self._go_client.srv_name} (Trigger), "
+            f"confirm_frames={self.confirm_frames}"
+            + (f", 送信後に {control_service} へ SetBool(false)" if control_service else ""))
+
+    def _on_active(self, msg):
+        with self._lock:
+            if bool(msg.data) == self._active:
+                return
+            self._active = bool(msg.data)
+            self._streak = 0
+            if self._active:
+                self._result = ""
+        self._node.get_logger().info("認識開始（ゴーサイン判定を有効化）" if msg.data else "認識停止")
+
+    def update(self, ok, reason=""):
+        with self._lock:
+            self._reason = reason
+            if not self._active or self._pending is not None:
+                self._streak = 0
+                return False
+            if not ok:
+                self._streak = 0
+                return False
+            self._streak += 1
+            if self._streak < self.confirm_frames:
+                return False
+            if not self._go_client.service_is_ready():
+                self._result = "next_wp service not found"
+                return False
+            self._active = False
+            self._streak = 0
+            self._result = ""
+            self._sent_at = time.monotonic()
+            self._pending = self._go_client.call_async(self._trigger.Request())
+            self._pending.add_done_callback(self._on_go_done)
+        self._node.get_logger().info(f"ゴーサイン送信 ({self._go_client.srv_name}): {reason}")
+        self._stop_source()
+        return True
+
+    def _stop_source(self):
+        if self._control_client is None:
+            return
+        if not self._control_client.service_is_ready():
+            self._node.get_logger().warn(f"{self._control_client.srv_name} が見つからず、画像入力を停止できません")
+            return
+        self._control_client.call_async(self._set_bool.Request(data=False))
+
+    def _on_go_done(self, future):
+        with self._lock:
+            if future is not self._pending:
+                return
+            self._pending = None
+            try:
+                result = future.result()
+                self._result = "accepted" if result.success else "rejected"
+                message = result.message
+            except Exception as error:
+                self._result = "error"
+                message = str(error)
+        log = self._node.get_logger()
+        (log.info if self._result == "accepted" else log.warn)(f"ゴーサイン応答: {self._result} {message}")
+
+    def _on_tick(self):
+        with self._lock:
+            if (self._pending is not None
+                    and time.monotonic() - self._sent_at > self.response_timeout_sec):
+                self._pending = None
+                self._result = "response unknown (no retry)"
+        if self._result == "response unknown (no retry)":
+            self._node.get_logger().warn("ゴーサイン応答なし。再送しません", throttle_duration_sec=30.0)
+
+    def status_text(self):
+        with self._lock:
+            if self._pending is not None:
+                return "GO: sent; waiting for response"
+            if self._result and not self._active:
+                return f"GO: {self._result}"
+            if not self._active:
+                return "GO: waiting for start service"
+            if self._result:
+                return f"GO: {self._result}"
+            if self._streak > 0:
+                return f"GO: confirming {self._streak}/{self.confirm_frames}"
+            return f"GO: hold ({self._reason})" if self._reason else "GO: hold"

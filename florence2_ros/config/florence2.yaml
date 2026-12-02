@@ -31,4 +31,7 @@ florence2_node:
     go_class: "Trafficlight_blue"
     go_min_confidence: 0.5
     go_confirm_frames: 3
+    go_mode: "service"
+    go_service: "/waypoint_sender_node/next_wp"
+    go_active_topic: "/traffic_light/active"
     annotate_every_frame: true

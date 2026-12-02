@@ -23,6 +23,7 @@ setup(
     entry_points={
         "console_scripts": [
             "florence2_node = florence2_ros.florence2_node:main",
+            "tl_source_control = florence2_ros.source_control:main",
         ],
     },
 )

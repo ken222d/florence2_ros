@@ -21,7 +21,7 @@ from std_msgs.msg import String
 from transformers import AutoProcessor, Florence2ForConditionalGeneration
 from vision_msgs.msg import Detection2D, Detection2DArray, ObjectHypothesisWithPose
 
-from florence2_ros.signal_go import SignalGoGate
+from florence2_ros.signal_go import ServiceGoGate, SignalGoGate
 
 TL_VEHICLE_TASK = "<TRAFFIC_LIGHT_MASK_VEHICLE>"
 
@@ -73,6 +73,7 @@ class Florence2Node(Node):
         self.tl_last = None
         self.yolo_last = None
         self.yolo_seq = 0
+        self.yolo_red_conf = 0.0
         self.declare_parameter("go_enable", False)
         self.declare_parameter("go_robot_id", "orne_box")
         self.declare_parameter("go_class", "Trafficlight_blue")
@@ -82,6 +83,10 @@ class Florence2Node(Node):
         self.declare_parameter("go_waiting_topic", "/traffic_signal/waiting")
         self.declare_parameter("go_topic", "/traffic_signal/go")
         self.declare_parameter("go_ack_topic", "/traffic_signal/ack")
+        self.declare_parameter("go_mode", "topic")
+        self.declare_parameter("go_service", "/waypoint_sender_node/next_wp")
+        self.declare_parameter("go_active_topic", "/traffic_light/active")
+        self.declare_parameter("go_control_service", "")
         self.add_on_set_parameters_callback(self._on_set_params)
 
         model_id = self.get_parameter("model_id").value
@@ -125,10 +130,18 @@ class Florence2Node(Node):
         self.go_gate = None
         if self.get_parameter("go_enable").value:
             gp = lambda name: self.get_parameter(name).value
-            self.go_gate = SignalGoGate(
-                self, gp("go_robot_id"), gp("go_confirm_frames"), gp("go_heartbeat_topic"),
-                gp("go_waiting_topic"), gp("go_topic"), gp("go_ack_topic"),
-                callback_group=MutuallyExclusiveCallbackGroup())
+            mode = gp("go_mode")
+            if mode == "service":
+                self.go_gate = ServiceGoGate(
+                    self, gp("go_confirm_frames"), gp("go_service"), gp("go_active_topic"),
+                    gp("go_control_service"), callback_group=MutuallyExclusiveCallbackGroup())
+            elif mode == "topic":
+                self.go_gate = SignalGoGate(
+                    self, gp("go_robot_id"), gp("go_confirm_frames"), gp("go_heartbeat_topic"),
+                    gp("go_waiting_topic"), gp("go_topic"), gp("go_ack_topic"),
+                    callback_group=MutuallyExclusiveCallbackGroup())
+            else:
+                raise ValueError(f'go_mode は "service" か "topic": {mode}')
 
         rate = self.get_parameter("process_rate").value
         period = 1.0 / rate if rate > 0 else 0.001
@@ -308,6 +321,8 @@ class Florence2Node(Node):
                  and (not classes or p.get("class") in classes)]
         with self.lock:
             self.yolo_seq += 1
+            self.yolo_red_conf = max([float(p.get("confidence", 0.0)) for p in preds
+                                      if "red" in str(p.get("class", "")).lower()] or [0.0])
             if not cands:
                 return
             best = max(cands, key=lambda p: float(p["width"]) * float(p["height"]))
@@ -517,6 +532,9 @@ class Florence2Node(Node):
         min_conf = float(self.get_parameter("go_min_confidence").value)
         if conf < min_conf:
             return False, f"{cls} {conf:.2f}<{min_conf:.2f}"
+        red_conf = self.yolo_red_conf
+        if red_conf >= min_conf:
+            return False, f"red also detected {red_conf:.2f}"
         vehicles = value.get("labels") or []
         if vehicles:
             return False, f"vehicles={len(vehicles)}"
@@ -605,6 +623,9 @@ def main(args=None):
         executor.spin()
     except KeyboardInterrupt:
         pass
+    except Exception:
+        if rclpy.ok():
+            raise
     finally:
         signal.signal(signal.SIGINT, signal.SIG_IGN)
         node.destroy_node()

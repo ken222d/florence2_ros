@@ -35,13 +35,16 @@ def _launch_setup(context):
         )))
         use_tl = False
 
-    bag = arg("bag")
-    use_camera = _is_true(arg("use_camera")) and not bag
+    bag = arg("bag").strip()
     if bag:
-        actions.append(ExecuteProcess(
-            cmd=["ros2", "bag", "play", bag] + shlex.split(arg("bag_args")),
-            name="rosbag_play", output="screen",
-        ))
+        bag = os.path.abspath(os.path.expanduser(bag))
+        if not os.path.exists(bag):
+            actions.append(LogInfo(msg=f"[WARN] rosbag が見つかりません: {bag}"))
+    use_camera = _is_true(arg("use_camera")) and not bag
+    trigger = arg("trigger_service").strip()
+    bag_cmd = ["ros2", "bag", "play", bag] + shlex.split(arg("bag_args"))
+    if bag and not trigger:
+        actions.append(ExecuteProcess(cmd=bag_cmd, name="rosbag_play", output="screen"))
 
     sender_cmd = [
         "python3", os.path.join(tl_dir, "camera_image_sender.py"),
@@ -54,10 +57,26 @@ def _launch_setup(context):
         "--fourcc", arg("fourcc"),
     ]
     sender_cmd.append("--no-http")
-    if use_camera:
+    if use_camera and not trigger:
         actions.append(ExecuteProcess(
             cmd=sender_cmd, cwd=tl_dir, name="camera_image_sender",
             output="screen", additional_env=unbuffered,
+        ))
+
+    if trigger and (bag or use_camera):
+        source_cmd, label = ((bag_cmd, "rosbag 再生") if bag else (sender_cmd, "カメラ送信"))
+        actions.append(Node(
+            package="florence2_ros",
+            executable="tl_source_control",
+            name="tl_source_control",
+            output="screen",
+            parameters=[{
+                "service_name": trigger,
+                "command": shlex.join(source_cmd),
+                "cwd": tl_dir,
+                "label": label,
+                "autostart": _is_true(arg("trigger_autostart")),
+            }],
         ))
 
     if use_tl:
@@ -76,6 +95,17 @@ def _launch_setup(context):
 
     if _is_true(arg("use_florence2")):
         fl_python = arg("florence2_python") or os.path.join(src, "florence2_venv", "bin", "python")
+        fl_overrides = {}
+        if arg("tl_source"):
+            fl_overrides["tl_source"] = arg("tl_source")
+        if arg("go_mode"):
+            fl_overrides["go_mode"] = arg("go_mode")
+        if trigger:
+            fl_overrides["go_control_service"] = trigger
+        else:
+            actions.append(LogInfo(msg=(
+                "[INFO] trigger_service が空なので、カメラ/rosbag はすぐに起動します。"
+                "go_mode=service の場合ゴーサインは送られません。")))
         actions.append(Node(
             package="florence2_ros",
             executable="florence2_node",
@@ -83,7 +113,7 @@ def _launch_setup(context):
             exec_name="florence2_node",
             output="screen",
             prefix=fl_python,
-            parameters=[arg("config")] + ([{"tl_source": arg("tl_source")}] if arg("tl_source") else []),
+            parameters=[arg("config"), fl_overrides],
             remappings=[("image", image_topic)],
         ))
     return actions
@@ -99,6 +129,11 @@ def generate_launch_description():
                               description="指定するとこの rosbag を再生し、カメラは起動しない"),
         DeclareLaunchArgument("bag_args", default_value="",
                               description='ros2 bag play への追加引数 例: "--loop --rate 0.5"'),
+        DeclareLaunchArgument("trigger_service", default_value="/mission/control_B",
+                              description="指定すると std_srvs/SetBool サービスを提供し、true でカメラ/rosbag を起動、"
+                                          "false で停止。空にするとカメラ/rosbag をすぐ起動"),
+        DeclareLaunchArgument("trigger_autostart", default_value="false",
+                              description="trigger_service 使用時、サービスを待たずに最初から起動するか"),
         DeclareLaunchArgument("camera", default_value="0", description="USBカメラ番号（/dev/videoN の N）"),
         DeclareLaunchArgument("width", default_value="1280"),
         DeclareLaunchArgument("height", default_value="720"),
@@ -118,6 +153,8 @@ def generate_launch_description():
                               description="Florence-2 用 python（空なら src/florence2_venv/bin/python）"),
         DeclareLaunchArgument("config",
                               default_value=os.path.join(_SHARE, "config", "florence2.yaml")),
+        DeclareLaunchArgument("go_mode", default_value="",
+                              description='ゴーサイン方式: "service"(next_wp Trigger) / "topic"（空なら config の値）'),
         DeclareLaunchArgument("tl_source", default_value="",
                               description='信号機の位置: "yolo" / "florence"（空なら config の値）'),
         OpaqueFunction(function=_launch_setup),
