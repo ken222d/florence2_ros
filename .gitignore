@@ -1,0 +1,4 @@
+florence2_venv/
+__pycache__/
+*.pyc
+*.tgz
