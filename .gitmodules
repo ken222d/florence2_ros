@@ -1,0 +1,3 @@
+[submodule "traffic_light_detection"]
+	path = traffic_light_detection
+	url = https://github.com/ken222d/traffic_light_detection
