@@ -65,6 +65,9 @@ class Florence2Node(Node):
         self.declare_parameter("tl_total_waypoints", 0)
         self.declare_parameter("tl_left_ratio_before_half", 0.8)
         self.declare_parameter("tl_left_ratio_after_half", 0.2)
+        self.declare_parameter("tl_trigger_topic", "/traffic_light/trigger")
+        self.declare_parameter("tl_before_half_services", ["/mission/control_B1"])
+        self.declare_parameter("tl_after_half_services", ["/mission/control_B2"])
         self.declare_parameter("tl_source", "florence")
         self.declare_parameter("tl_yolo_topic", "/traffic_light/yolo")
         self.declare_parameter("tl_yolo_min_conf", 0.4)
@@ -115,6 +118,15 @@ class Florence2Node(Node):
 
         self.sub_yolo = self.create_subscription(
             String, self.get_parameter("tl_yolo_topic").value, self._on_yolo, 10,
+            callback_group=MutuallyExclusiveCallbackGroup(),
+        )
+
+        self.trigger_service = None
+        self.create_subscription(
+            String, self.get_parameter("tl_trigger_topic").value, self._on_trigger,
+            QoSProfile(history=HistoryPolicy.KEEP_LAST, depth=1,
+                       reliability=ReliabilityPolicy.RELIABLE,
+                       durability=DurabilityPolicy.TRANSIENT_LOCAL),
             callback_group=MutuallyExclusiveCallbackGroup(),
         )
 
@@ -244,9 +256,23 @@ class Florence2Node(Node):
         with self.lock:
             self.waypoint = (index, total if type(total) is int and total > 0 else None)
 
+    def _on_trigger(self, msg):
+        with self.lock:
+            changed = msg.data != self.trigger_service
+            self.trigger_service = msg.data
+        if changed:
+            ratio, _, why = self._mask_left_ratio()
+            self.get_logger().info(f"マスク左比率 {ratio:.2f} ({why})")
+
     def _mask_left_ratio(self):
         with self.lock:
             waypoint = self.waypoint
+            trigger = self.trigger_service
+        if trigger:
+            if trigger in (self.get_parameter("tl_before_half_services").value or []):
+                return float(self.get_parameter("tl_left_ratio_before_half").value), None, f"service {trigger}"
+            if trigger in (self.get_parameter("tl_after_half_services").value or []):
+                return float(self.get_parameter("tl_left_ratio_after_half").value), None, f"service {trigger}"
         default = float(self.get_parameter("tl_mask_left_ratio").value)
         if waypoint is None:
             return default, None, "no waypoint"

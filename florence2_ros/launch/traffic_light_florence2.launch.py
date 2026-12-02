@@ -41,7 +41,8 @@ def _launch_setup(context):
         if not os.path.exists(bag):
             actions.append(LogInfo(msg=f"[WARN] rosbag が見つかりません: {bag}"))
     use_camera = _is_true(arg("use_camera")) and not bag
-    trigger = arg("trigger_service").strip()
+    triggers = [t.strip() for t in arg("trigger_service").split(",") if t.strip()]
+    trigger = triggers[0] if triggers else ""
     bag_cmd = ["ros2", "bag", "play", bag] + shlex.split(arg("bag_args"))
     if bag and not trigger:
         actions.append(ExecuteProcess(cmd=bag_cmd, name="rosbag_play", output="screen"))
@@ -71,7 +72,7 @@ def _launch_setup(context):
             name="tl_source_control",
             output="screen",
             parameters=[{
-                "service_name": trigger,
+                "service_names": triggers,
                 "command": shlex.join(source_cmd),
                 "cwd": tl_dir,
                 "label": label,
@@ -129,9 +130,9 @@ def generate_launch_description():
                               description="指定するとこの rosbag を再生し、カメラは起動しない"),
         DeclareLaunchArgument("bag_args", default_value="",
                               description='ros2 bag play への追加引数 例: "--loop --rate 0.5"'),
-        DeclareLaunchArgument("trigger_service", default_value="/mission/control_B",
+        DeclareLaunchArgument("trigger_service", default_value="/mission/control_B1,/mission/control_B2",
                               description="指定すると std_srvs/SetBool サービスを提供し、true でカメラ/rosbag を起動、"
-                                          "false で停止。空にするとカメラ/rosbag をすぐ起動"),
+                                          "false で停止。カンマ区切りで複数可。空にするとカメラ/rosbag をすぐ起動"),
         DeclareLaunchArgument("trigger_autostart", default_value="false",
                               description="trigger_service 使用時、サービスを待たずに最初から起動するか"),
         DeclareLaunchArgument("camera", default_value="0", description="USBカメラ番号（/dev/videoN の N）"),

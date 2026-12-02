@@ -8,24 +8,21 @@ import rclpy
 from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
-from std_msgs.msg import Bool
+from std_msgs.msg import Bool, String
 from std_srvs.srv import SetBool
 
 
 class SourceControlNode(Node):
-    def _publish_active(self, value):
-        if rclpy.ok(context=self.context):
-            self._active_pub.publish(Bool(data=value))
-
     def __init__(self):
         super().__init__("tl_source_control")
-        self.declare_parameter("service_name", "/mission/control_B")
+        self.declare_parameter("service_names", ["/mission/control_B1", "/mission/control_B2"])
         self.declare_parameter("command", "")
         self.declare_parameter("cwd", "")
         self.declare_parameter("label", "image source")
         self.declare_parameter("stop_timeout_sec", 5.0)
         self.declare_parameter("autostart", False)
         self.declare_parameter("active_topic", "/traffic_light/active")
+        self.declare_parameter("trigger_topic", "/traffic_light/trigger")
         self.command = shlex.split(self.get_parameter("command").value)
         if not self.command:
             raise ValueError("command が空です")
@@ -34,23 +31,34 @@ class SourceControlNode(Node):
         self.stop_timeout = float(self.get_parameter("stop_timeout_sec").value)
         self._lock = threading.Lock()
         self._proc = None
-        self._active_pub = self.create_publisher(
-            Bool, self.get_parameter("active_topic").value,
-            QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE,
-                       durability=DurabilityPolicy.TRANSIENT_LOCAL))
+        latched = QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE,
+                             durability=DurabilityPolicy.TRANSIENT_LOCAL)
+        self._active_pub = self.create_publisher(Bool, self.get_parameter("active_topic").value, latched)
+        self._trigger_pub = self.create_publisher(String, self.get_parameter("trigger_topic").value, latched)
         self._publish_active(False)
-        service_name = self.get_parameter("service_name").value
-        self._srv = self.create_service(SetBool, service_name, self._on_control)
+        names = [n.strip() for n in self.get_parameter("service_names").value if n.strip()]
+        if not names:
+            raise ValueError("service_names が空です")
+        self._srvs = []
+        for name in names:
+            srv = self.create_service(SetBool, name, lambda req, res, n=name: self._on_control(n, req, res))
+            self._srvs.append(srv)
+            self.get_logger().info(
+                f"{srv.srv_name} (std_srvs/SetBool) を待機中: true で {self.label} を起動、false で停止")
         self.create_timer(1.0, self._watch)
-        self.get_logger().info(
-            f"{self._srv.srv_name} (std_srvs/SetBool) を待機中: true で {self.label} を起動、false で停止")
         if self.get_parameter("autostart").value:
-            self._start()
+            self._start(self._srvs[0].srv_name)
+
+    def _publish_active(self, value):
+        if rclpy.ok(context=self.context):
+            self._active_pub.publish(Bool(data=value))
 
     def _running(self):
         return self._proc is not None and self._proc.poll() is None
 
-    def _start(self):
+    def _start(self, trigger):
+        if rclpy.ok(context=self.context):
+            self._trigger_pub.publish(String(data=trigger))
         if self._running():
             return "既に動作中"
         try:
@@ -59,7 +67,8 @@ class SourceControlNode(Node):
         except OSError as error:
             self._proc = None
             raise RuntimeError(f"{self.label} の起動に失敗: {error}") from error
-        self.get_logger().info(f"{self.label} を起動 (pid={self._proc.pid}): {shlex.join(self.command)}")
+        self.get_logger().info(
+            f"{trigger} を受信、{self.label} を起動 (pid={self._proc.pid}): {shlex.join(self.command)}")
         self._publish_active(True)
         return "動作中"
 
@@ -82,10 +91,10 @@ class SourceControlNode(Node):
         self.get_logger().info(f"{self.label} を停止")
         return "停止中"
 
-    def _on_control(self, request, response):
+    def _on_control(self, name, request, response):
         with self._lock:
             try:
-                response.message = self._start() if request.data else self._stop()
+                response.message = self._start(name) if request.data else self._stop()
                 response.success = True
             except RuntimeError as error:
                 self.get_logger().error(str(error))

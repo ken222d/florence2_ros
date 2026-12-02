@@ -26,6 +26,8 @@ florence2_node:
     tl_total_waypoints: 20
     tl_left_ratio_before_half: 0.8
     tl_left_ratio_after_half: 0.2
+    tl_before_half_services: ["/mission/control_B1"]
+    tl_after_half_services: ["/mission/control_B2"]
     go_enable: true
     go_robot_id: "orne_box"
     go_class: "Trafficlight_blue"
