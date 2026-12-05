@@ -81,6 +81,10 @@ class Florence2Node(Node):
         self.declare_parameter("go_robot_id", "orne_box")
         self.declare_parameter("go_class", "Trafficlight_blue")
         self.declare_parameter("go_min_confidence", 0.8)
+        self.declare_parameter(
+            "go_min_vehicle_height", 0.0,
+            ParameterDescriptor(description="これ以下の高さの車両bboxはゴー判定で無視する。"
+                                            "1.0以下なら画像高さに対する比率、超えるならピクセル"))
         self.declare_parameter("go_confirm_frames", 3)
         self.declare_parameter("go_heartbeat_topic", "/traffic_signal/heartbeat")
         self.declare_parameter("go_waiting_topic", "/traffic_signal/waiting")
@@ -170,7 +174,8 @@ class Florence2Node(Node):
         for p in params:
             if p.name == "model_id":
                 return SetParametersResult(successful=False, reason="model_id は起動時のみ指定可能")
-            if p.name.startswith("go_") and p.name not in ("go_class", "go_min_confidence"):
+            if p.name.startswith("go_") and p.name not in ("go_class", "go_min_confidence",
+                                                                   "go_min_vehicle_height"):
                 return SetParametersResult(successful=False, reason=f"{p.name} は起動時のみ指定可能")
             if p.name == "tl_yolo_topic":
                 return SetParametersResult(successful=False, reason="tl_yolo_topic は起動時のみ指定可能")
@@ -519,7 +524,7 @@ class Florence2Node(Node):
         dt = time.time() - t0
         value = self._filter_large_boxes(value, cv_img.shape)
         if self.go_gate is not None and task == TL_VEHICLE_TASK:
-            ok, reason = self._go_condition(value)
+            ok, reason = self._go_condition(value, cv_img.shape[0])
             self.go_gate.update(ok, reason)
             value["go_ok"] = ok
             value["go_reason"] = reason
@@ -546,7 +551,7 @@ class Florence2Node(Node):
             img_msg.header = msg.header
             self.pub_img.publish(img_msg)
 
-    def _go_condition(self, value):
+    def _go_condition(self, value, img_h):
         if self.get_parameter("tl_source").value != "yolo":
             return False, "tl_source is not yolo"
         if value.get("traffic_light_source") != "yolo":
@@ -561,10 +566,16 @@ class Florence2Node(Node):
         red_conf = self.yolo_red_conf
         if red_conf >= min_conf:
             return False, f"red also detected {red_conf:.2f}"
-        vehicles = value.get("labels") or []
+        min_h = float(self.get_parameter("go_min_vehicle_height").value)
+        if 0.0 < min_h <= 1.0:
+            min_h *= img_h
+        heights = [abs(y2 - y1) for _, y1, _, y2 in (value.get("bboxes") or [])]
+        vehicles = [hh for hh in heights if hh > min_h]
+        ignored = len(heights) - len(vehicles)
         if vehicles:
-            return False, f"vehicles={len(vehicles)}"
-        return True, f"{cls} {conf:.2f}, no vehicles"
+            return False, f"vehicles={len(vehicles)} (max h={max(vehicles):.0f}px > {min_h:.0f}px)"
+        note = f", ignored {ignored} small (h<={min_h:.0f}px)" if ignored else ""
+        return True, f"{cls} {conf:.2f}, no vehicles{note}"
 
     @staticmethod
     def _to_detections(header, value):
